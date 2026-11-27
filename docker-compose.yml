@@ -1,0 +1,90 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: documentor_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-documentor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-documentor_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-documentor}
+    ports:
+      - "5432:5432"
+    volumes:
+      - documentor_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-documentor}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Microservicio 1/2: autenticación (registro, login, JWT). Único dueño de
+  # la tabla "users". No conoce documentos, plantillas ni IA.
+  auth:
+    build:
+      context: ./backend-auth
+    container_name: documentor_auth
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://documentor:documentor_dev_password@db:5432/documentor}
+    depends_on:
+      db:
+        condition: service_healthy
+    # Sin "ports": solo accesible dentro de la red de docker-compose, a
+    # través del gateway (igual que "backend" más abajo).
+
+  # Microservicio 2/2: core — documentos, plantillas, secciones, IA. Valida
+  # el JWT que emitió "auth" (mismo JWT_SECRET_KEY compartido por .env) pero
+  # nunca emite tokens ni expone /register ni /login.
+  backend:
+    build:
+      context: ./backend
+    container_name: documentor_backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://documentor:documentor_dev_password@db:5432/documentor}
+    depends_on:
+      db:
+        condition: service_healthy
+      auth:
+        condition: service_started
+    volumes:
+      - documentor_storage:/app/storage
+    command: >
+      sh -c "alembic upgrade head &&
+             python -m app.utils.seed_ieee830 &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  # Gateway: único punto de entrada HTTP de la API. El frontend solo conoce
+  # esta dirección; el gateway decide a cuál microservicio reenviar cada
+  # petición según el prefijo de la ruta (ver gateway/nginx.conf).
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: documentor_gateway
+    restart: unless-stopped
+    depends_on:
+      - auth
+      - backend
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8000:80"
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: http://localhost:8000/api
+    container_name: documentor_frontend
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    ports:
+      - "5173:80"
+
+volumes:
+  documentor_db_data:
+  documentor_storage:
